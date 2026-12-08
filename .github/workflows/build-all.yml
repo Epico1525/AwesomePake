@@ -1,0 +1,286 @@
+name: Build 100 Multi-OS Web Apps
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: 'Batch da compilare (all, 0, 1, 2, 3)'
+        required: true
+        default: 'all'
+      target_os:
+        description: 'OS da compilare (all, windows, macos, linux, android)'
+        required: true
+        default: 'all'
+  push:
+    branches: [ main ]
+    paths:
+      - 'apps.json'
+      - 'scripts/**'
+      - '.github/workflows/build-all.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      batches: ${{ steps.split.outputs.batches }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: split
+        run: |
+          python3 -c '
+          import json, os
+          apps = json.load(open("apps.json"))
+          batch_size = 25
+          chunks = [apps[i:i+batch_size] for i in range(0, len(apps), batch_size)]
+          selected = os.environ.get("BATCH_INPUT", "all")
+          indices = list(range(len(chunks))) if selected == "all" else [int(selected)]
+          print(f"batches={json.dumps(indices)}")
+          ' >> $GITHUB_OUTPUT
+        env:
+          BATCH_INPUT: ${{ github.event.inputs.batch || 'all' }}
+
+  # ==============================================================================
+  # 1. WINDOWS (.msi)
+  # ==============================================================================
+  build-windows:
+    needs: prepare-matrix
+    if: ${{ (github.event.inputs.target_os || 'all') == 'all' || github.event.inputs.target_os == 'windows' }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        batch_idx: ${{ fromJson(needs.prepare-matrix.outputs.batches) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm install -g pake-cli
+      - name: Build Windows Batch
+        shell: pwsh
+        run: |
+          $apps = Get-Content apps.json | ConvertFrom-Json
+          $start = ${{ matrix.batch_idx }} * 25
+          $slice = $apps | Select-Object -Skip $start -First 25
+          $inject = "$PWD\scripts\adblocker.js,$PWD\scripts\trackerblocker.js"
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Set-Location dist-win
+          foreach ($app in $slice) {
+            Write-Host "Building Windows MSI: $($app.name)"
+            pake "$($app.url)" --name "$($app.name)" --width 1280 --height 800 --inject "$inject"
+          }
+      - name: Upload Windows Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "windows-msi-latest"
+          name: "Windows Installers (.msi)"
+          files: dist-win/*.msi
+
+  # ==============================================================================
+  # 2. MACOS (.dmg)
+  # ==============================================================================
+  build-macos:
+    needs: prepare-matrix
+    if: ${{ (github.event.inputs.target_os || 'all') == 'all' || github.event.inputs.target_os == 'macos' }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        batch_idx: ${{ fromJson(needs.prepare-matrix.outputs.batches) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm install -g pake-cli
+      - name: Build macOS Batch
+        run: |
+          INJECT="$PWD/scripts/adblocker.js,$PWD/scripts/trackerblocker.js"
+          mkdir -p dist-mac && cd dist-mac
+          python3 -c '
+          import json, subprocess, os
+          apps = json.load(open("../apps.json"))
+          idx = int(os.environ["BATCH_IDX"])
+          for app in apps[idx*25:(idx+1)*25]:
+              print(f"Building macOS DMG: {app[\"name\"]}")
+              subprocess.run([
+                  "pake", app["url"],
+                  "--name", app["name"],
+                  "--width", "1280", "--height", "800",
+                  "--inject", os.environ["INJECT"]
+              ], check=False)
+          '
+        env:
+          BATCH_IDX: ${{ matrix.batch_idx }}
+      - name: Upload macOS Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "macos-dmg-latest"
+          name: "macOS Installers (.dmg)"
+          files: dist-mac/*.dmg
+
+  # ==============================================================================
+  # 3. LINUX (.deb, .rpm, .pkg.tar.zst nativi via Pake --targets deb,rpm,zst)
+  # ==============================================================================
+  build-linux:
+    needs: prepare-matrix
+    if: ${{ (github.event.inputs.target_os || 'all') == 'all' || github.event.inputs.target_os == 'linux' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        batch_idx: ${{ fromJson(needs.prepare-matrix.outputs.batches) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux Tauri Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev rpm zstd
+          npm install -g pake-cli
+      - name: Build DEB, RPM and Arch ZST
+        run: |
+          INJECT="$PWD/scripts/adblocker.js,$PWD/scripts/trackerblocker.js"
+          mkdir -p dist-linux && cd dist-linux
+          python3 -c '
+          import json, subprocess, os
+          apps = json.load(open("../apps.json"))
+          idx = int(os.environ["BATCH_IDX"])
+          for app in apps[idx*25:(idx+1)*25]:
+              name = app["name"]
+              print(f"Building Linux packages (.deb, .rpm, .pkg.tar.zst): {name}")
+              subprocess.run([
+                  "pake", app["url"],
+                  "--name", name,
+                  "--width", "1280", "--height", "800",
+                  "--inject", os.environ["INJECT"],
+                  "--targets", "deb,rpm,zst"
+              ], check=False)
+          '
+        env:
+          BATCH_IDX: ${{ matrix.batch_idx }}
+      - name: Upload Linux Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "linux-packages-latest"
+          name: "Linux Packages (.deb, .rpm, .pkg.tar.zst)"
+          files: |
+            dist-linux/*.deb
+            dist-linux/*.rpm
+            dist-linux/*.pkg.tar.zst
+
+  # ==============================================================================
+  # 4. ANDROID (.apk con WebView + AdBlocker/TrackerBlocker iniettati)
+  # ==============================================================================
+  build-android:
+    needs: prepare-matrix
+    if: ${{ (github.event.inputs.target_os || 'all') == 'all' || github.event.inputs.target_os == 'android' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        batch_idx: ${{ fromJson(needs.prepare-matrix.outputs.batches) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK & Build APKs
+        run: |
+          yes | sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          mkdir -p dist-apk
+          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=WebApp,O=OpenSource,C=US"
+          
+          python3 -c '
+          import json, os, subprocess, shutil
+          apps = json.load(open("apps.json"))
+          idx = int(os.environ["BATCH_IDX"])
+          ad_js = open("scripts/adblocker.js").read()
+          tr_js = open("scripts/trackerblocker.js").read()
+          combined_js = json.dumps(ad_js + "\n" + tr_js)
+
+          for app in apps[idx*25:(idx+1)*25]:
+              name = app["name"]
+              pkg = f"com.webapp.{name.lower()}"
+              url = app["url"]
+              proj = f"android_tmp/{name}"
+              os.makedirs(f"{proj}/app/src/main/java/com/webapp", exist_ok=True)
+              
+              with open(f"{proj}/settings.gradle", "w") as f:
+                  f.write("pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositories { google(); mavenCentral() } }\ninclude \":app\"\n")
+              with open(f"{proj}/build.gradle", "w") as f:
+                  f.write("plugins { id \"com.android.application\" version \"8.2.2\" apply false }\n")
+              with open(f"{proj}/app/build.gradle", "w") as f:
+                  f.write(f"""
+          plugins {{ id "com.android.application" }}
+          android {{
+              namespace "{pkg}"
+              compileSdk 34
+              defaultConfig {{ applicationId "{pkg}"; minSdk 24; targetSdk 34; versionCode 1; versionName "1.0" }}
+              signingConfigs {{ debug {{ storeFile file("../../debug.keystore"); storePassword "android"; keyAlias "androiddebugkey"; keyPassword "android" }} }}
+              buildTypes {{ release {{ signingConfig signingConfigs.debug; minifyEnabled false }} }}
+          }}
+          """)
+              with open(f"{proj}/app/src/main/AndroidManifest.xml", "w") as f:
+                  f.write(f"""<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="{name}" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.NoTitleBar">
+                  <activity android:name="com.webapp.MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>""")
+              with open(f"{proj}/app/src/main/java/com/webapp/MainActivity.java", "w") as f:
+                  f.write(f"""package com.webapp;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          public class MainActivity extends Activity {{
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
+                  WebView wv = new WebView(this);
+                  WebSettings s = wv.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  wv.setWebViewClient(new WebViewClient() {{
+                      @Override
+                      public void onPageFinished(WebView view, String url) {{
+                          view.evaluateJavascript({combined_js}, null);
+                      }}
+                  }});
+                  setContentView(wv);
+                  wv.loadUrl("{url}");
+              }}
+          }}""")
+              subprocess.run(["gradle", "-p", proj, "assembleRelease", "--no-daemon"], check=False)
+              apk_src = f"{proj}/app/build/outputs/apk/release/app-release.apk"
+              if os.path.exists(apk_src):
+                  shutil.copy(apk_src, f"dist-apk/{name}.apk")
+              shutil.rmtree(proj, ignore_errors=True)
+          '
+        env:
+          BATCH_IDX: ${{ matrix.batch_idx }}
+      - name: Upload Android Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "android-apk-latest"
+          name: "Android Packages (.apk)"
+          files: dist-apk/*.apk
